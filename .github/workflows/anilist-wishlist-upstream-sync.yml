@@ -1,0 +1,104 @@
+name: Sync AniList Wishlist PR with upstream
+
+on:
+  schedule:
+    - cron: "23 */6 * * *"
+  workflow_dispatch:
+
+concurrency:
+  group: anilist-wishlist-upstream-sync
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+
+jobs:
+  sync:
+    name: Sync feature branch
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout fork default branch
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          fetch-depth: 0
+          persist-credentials: true
+
+      - name: Check PR and fetch branches
+        id: refs
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          pr_json="$(curl --fail --silent --show-error https://api.github.com/repos/mihonapp/mihon/pulls/4362)"
+          state="$(jq -r '.state' <<< "$pr_json")"
+          merged="$(jq -r '.merged' <<< "$pr_json")"
+          head_repo="$(jq -r '.head.repo.full_name // ""' <<< "$pr_json")"
+          head_ref="$(jq -r '.head.ref' <<< "$pr_json")"
+          api_head_sha="$(jq -r '.head.sha' <<< "$pr_json")"
+
+          if [[ "$state" != "open" || "$merged" != "false" ]]; then
+            echo "PR #4362 is not open; no sync is needed."
+            exit 0
+          fi
+
+          if [[ "$head_repo" != "hello-hmemon/mihon" || "$head_ref" != "feature/anilist-wishlist" ]]; then
+            echo "::error::PR #4362 no longer points to the expected fork branch."
+            exit 1
+          fi
+
+          git remote add upstream https://github.com/mihonapp/mihon.git
+          git fetch --no-tags origin "refs/heads/feature/anilist-wishlist:refs/remotes/origin/feature/anilist-wishlist"
+          git fetch --no-tags upstream "refs/heads/main:refs/remotes/upstream/main"
+
+          fetched_head_sha="$(git rev-parse refs/remotes/origin/feature/anilist-wishlist)"
+          if [[ "$fetched_head_sha" != "$api_head_sha" ]]; then
+            echo "::error::PR head and fetched fork branch differ; refusing to push."
+            echo "PR API: $api_head_sha" >> "$GITHUB_STEP_SUMMARY"
+            echo "Fork branch: $fetched_head_sha" >> "$GITHUB_STEP_SUMMARY"
+            exit 1
+          fi
+
+          echo "pr_head_sha=$fetched_head_sha" >> "$GITHUB_OUTPUT"
+          echo "upstream_sha=$(git rev-parse refs/remotes/upstream/main)" >> "$GITHUB_OUTPUT"
+
+      - name: Merge upstream and push only if conflict-free
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git checkout --detach refs/remotes/origin/feature/anilist-wishlist
+
+          if git merge-base --is-ancestor refs/remotes/upstream/main HEAD; then
+            echo "Feature branch already contains upstream/main."
+            echo "No update required." >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+
+          if git merge --no-edit refs/remotes/upstream/main; then
+            new_head="$(git rev-parse HEAD)"
+            git push origin HEAD:refs/heads/feature/anilist-wishlist
+            echo "Successfully synced and pushed: $new_head" >> "$GITHUB_STEP_SUMMARY"
+          else
+            conflicts="$(git diff --name-only --diff-filter=U || true)"
+            git merge --abort
+            {
+              echo "## Upstream sync blocked by merge conflicts"
+              echo
+              echo "No changes were pushed. Conflicted paths:"
+              echo
+              if [[ -n "$conflicts" ]]; then
+                while IFS= read -r path; do
+                  echo "- `$path`"
+                done <<< "$conflicts"
+              else
+                echo "- Conflict detected; Git did not report unmerged paths."
+              fi
+              echo
+              echo "Manual or AI-assisted semantic resolution is required."
+            } >> "$GITHUB_STEP_SUMMARY"
+            echo "::error::Upstream merge has conflicts. Nothing was pushed."
+            exit 1
+          fi
