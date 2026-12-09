@@ -39,6 +39,7 @@ jobs:
 
           if [[ "$state" != "open" || "$merged" != "false" ]]; then
             echo "PR #4362 is not open; no sync is needed."
+            echo "should_sync=false" >> "$GITHUB_OUTPUT"
             exit 0
           fi
 
@@ -61,8 +62,10 @@ jobs:
 
           echo "pr_head_sha=$fetched_head_sha" >> "$GITHUB_OUTPUT"
           echo "upstream_sha=$(git rev-parse refs/remotes/upstream/main)" >> "$GITHUB_OUTPUT"
+          echo "should_sync=true" >> "$GITHUB_OUTPUT"
 
       - name: Merge upstream and push only if conflict-free
+        if: steps.refs.outputs.should_sync == 'true'
         shell: bash
         run: |
           set -euo pipefail
